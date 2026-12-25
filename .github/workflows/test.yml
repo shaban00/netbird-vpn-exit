@@ -1,0 +1,56 @@
+name: Test
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: shellcheck
+        run: |
+          sudo apt-get update && sudo apt-get install -y shellcheck
+          shellcheck install.sh rootfs/usr/local/bin/* tests/*.sh
+
+      - name: actionlint
+        run: |
+          bash <(curl -fsSL https://raw.githubusercontent.com/rhysd/actionlint/v1.7.12/scripts/download-actionlint.bash) 1.7.12
+          ./actionlint
+
+  test:
+    runs-on: ubuntu-latest
+    needs: lint
+    env:
+      IMAGE: localhost/netbird-vpn-exit:ci
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Build image
+        run: docker build -t "$IMAGE" .
+
+      - name: Routing, kill switch and attack tests
+        run: |
+          docker run --rm --privileged -v "$PWD":/src:ro --entrypoint bash "$IMAGE" \
+            -c 'apk add -q --no-cache util-linux-misc iputils procps >/dev/null && /src/tests/routing-test.sh'
+
+      - name: Installer tests
+        run: |
+          docker run --rm -v "$PWD":/src:ro --entrypoint bash "$IMAGE" \
+            -c 'apk add -q --no-cache util-linux-misc >/dev/null && /src/tests/install-test.sh'
+
+      - name: Container test
+        env:
+          NB_SETUP_KEY: ${{ secrets.NB_SETUP_KEY }}
+          NB_MANAGEMENT_URL: ${{ secrets.NB_MANAGEMENT_URL }}
+        run: |
+          [ -n "$NB_SETUP_KEY" ] || echo "::notice::No NB_SETUP_KEY secret; skipping the live NetBird part."
+          [ -n "$NB_MANAGEMENT_URL" ] || unset NB_MANAGEMENT_URL
+          tests/container-test.sh "$IMAGE"

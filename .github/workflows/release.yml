@@ -1,0 +1,62 @@
+name: release
+
+on:
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+'
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    uses: ./.github/workflows/test.yml
+    secrets: inherit
+
+  release:
+    runs-on: ubuntu-latest
+    needs: test
+    permissions:
+      contents: write
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Build and push image
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DOCKERHUB_USERNAME: ${{ vars.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          VERSION="${GITHUB_REF_NAME#v}"
+          images=("ghcr.io/${GITHUB_REPOSITORY,,}")
+          # Docker Hub too, once DOCKERHUB_USERNAME (variable) and DOCKERHUB_TOKEN (secret) are set.
+          if [[ -n "$DOCKERHUB_USERNAME" && -n "$DOCKERHUB_TOKEN" ]]; then
+            images+=("docker.io/${DOCKERHUB_USERNAME,,}/${GITHUB_REPOSITORY#*/}")
+          elif [[ -n "$DOCKERHUB_USERNAME$DOCKERHUB_TOKEN" ]]; then
+            echo "::error::set both the DOCKERHUB_USERNAME variable and the DOCKERHUB_TOKEN secret, or neither"
+            exit 1
+          fi
+          tags=()
+          for image in "${images[@]}"; do
+            tags+=(-t "$image:$VERSION" -t "$image:latest")
+          done
+          # Privileged, so it runs before any registry credentials exist on the runner.
+          docker run --rm --privileged \
+            tonistiigi/binfmt:qemu-v10.2.3@sha256:400a4873b838d1b89194d982c45e5fb3cda4593fbfd7e08a02e76b03b21166f0 --install arm64
+          docker buildx create --use --name multiarch
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          if [[ ${#images[@]} -gt 1 ]]; then
+            echo "$DOCKERHUB_TOKEN" | docker login docker.io -u "$DOCKERHUB_USERNAME" --password-stdin
+          fi
+          docker buildx build --platform linux/amd64,linux/arm64 "${tags[@]}" --push .
+          for image in "${images[@]}"; do echo "Pushed $image:$VERSION and :latest"; done
+
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release create "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" --generate-notes --latest \
+            install.sh docker-compose.yml

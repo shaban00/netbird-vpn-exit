@@ -1,0 +1,29 @@
+services:
+  vpn-exit:
+    image: ${VPN_EXIT_IMAGE:-ghcr.io/shaban00/netbird-vpn-exit:latest}
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      NB_WIREGUARD_PORT: ${NB_HOST_PORT:-51820}
+    cap_add:
+      - NET_ADMIN
+      - NET_RAW
+      - SYS_ADMIN
+      - SYS_RESOURCE
+    devices:
+      - /dev/net/tun:/dev/net/tun
+    sysctls:
+      net.ipv4.ip_forward: "1"
+      net.ipv4.conf.all.rp_filter: "2"
+      net.ipv4.conf.default.rp_filter: "2"
+      net.ipv6.conf.all.disable_ipv6: "0"
+      net.ipv6.conf.all.forwarding: "1"
+    ports:
+      # Lets peers connect directly instead of through a relay (much faster).
+      - "${NB_HOST_PORT:-51820}:${NB_HOST_PORT:-51820}/udp"
+    volumes:
+      - ./wg.conf:/config/wg.conf:ro
+      - netbird:/var/lib/netbird
+
+volumes:
+  netbird:

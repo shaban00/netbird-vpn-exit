@@ -1,0 +1,469 @@
+#!/usr/bin/env bash
+#
+# vpn-exit: connects to a VPN provider over WireGuard and sends the traffic of
+# NetBird peers that use this machine as their exit node through it.
+#
+#   vpn-exit up       bring up the provider tunnel, routing and kill switch
+#   vpn-exit watch    keep the tunnel healthy (runs in the background)
+#   vpn-exit health   exit 0 when the tunnel and NetBird are up
+#   vpn-exit status   show the tunnel, routing and kill switch
+#
+# Only traffic that arrives on the NetBird interface is routed into the provider tunnel.
+
+set -euo pipefail
+
+VPN_CONFIG="${VPN_CONFIG:-/config/wg.conf}"
+VPN_INTERFACE="${VPN_INTERFACE:-vpn0}"
+NB_INTERFACE_NAME="${NB_INTERFACE_NAME:-wt0}"
+VPN_EXIT_TABLE="${VPN_EXIT_TABLE:-51820}"
+VPN_EXIT_RULE_PRIORITY="${VPN_EXIT_RULE_PRIORITY:-100}"
+VPN_HANDSHAKE_MAX_AGE="${VPN_HANDSHAKE_MAX_AGE:-300}"
+VPN_WATCH_INTERVAL="${VPN_WATCH_INTERVAL:-30}"
+VPN_ALLOW_USERSPACE="${VPN_ALLOW_USERSPACE:-true}"
+EXIT_IP_CHECK_URL="${EXIT_IP_CHECK_URL-https://ipinfo.io/json}"
+REGION_CHECK_URL="${REGION_CHECK_URL-https://ipwho.is/}"
+COUNTRIES_FILE=/usr/local/share/vpn-exit/countries
+VPN_EXIT_SKIP_NETBIRD_CHECK="${VPN_EXIT_SKIP_NETBIRD_CHECK:-false}"
+VPN_EXIT_FWMARK="${VPN_EXIT_FWMARK:-0x51820}"
+NFT_TABLE="netbird_vpn_exit"
+STATE_DIR="${VPN_EXIT_STATE_DIR:-/run/vpn-exit}"
+WG_CONF="$STATE_DIR/wg.conf"
+DEFAULT_KEEPALIVE=25
+
+log() { printf '%s vpn-exit: %s\n' "$(date -Isec)" "$*" >&2; }
+warn() { log "WARNING: $*"; }
+die() {
+  log "ERROR: $*"
+  exit 1
+}
+
+trim() {
+  local s="$1"
+  s="${s#"${s%%[![:space:]]*}"}"
+  s="${s%"${s##*[![:space:]]}"}"
+  printf '%s' "$s"
+}
+
+
+output_has() {
+  local out
+  out="$("${@:2}" 2>/dev/null)" || return 1
+  [[ "$out" == *"$1"* ]]
+}
+
+is_true() {
+  case "${1,,}" in
+  1 | true | yes | on) return 0 ;;
+  0 | false | no | off | "") return 1 ;;
+  *) die "expected true or false, got: $1" ;;
+  esac
+}
+
+# parse_config reads a wg-quick style config (what VPN providers hand out) and
+# writes the part wg(8) understands to $WG_CONF. Sets ADDRESSES, MTU, DNS_SERVERS.
+parse_config() {
+  [[ -r "$VPN_CONFIG" ]] || die "no VPN config at $VPN_CONFIG: mount your provider's WireGuard config file there."
+  mkdir -p "$STATE_DIR"
+  (umask 077 && : >"$WG_CONF")
+
+  ADDRESSES=()
+  MTU=""
+  DNS_SERVERS=""
+  local section="" line key value lkey private_key="" peers=0 peer_key=0 peer_endpoint=0 allowed="" n=0
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    n=$((n + 1))
+    line="${line%%#*}"
+    line="$(trim "${line//$'\r'/}")"
+    [[ -z "$line" ]] && continue
+    if [[ "$line" =~ ^\[([A-Za-z]+)\]$ ]]; then
+      section="${BASH_REMATCH[1],,}"
+      case "$section" in
+      interface) printf '[Interface]\nFwMark = %s\n' "$VPN_EXIT_FWMARK" >>"$WG_CONF" ;;
+      peer)
+        peers=$((peers + 1))
+        printf '\n[Peer]\n' >>"$WG_CONF"
+        ;;
+      *) die "$VPN_CONFIG line $n: unknown section." ;;
+      esac
+      continue
+    fi
+    # Never print the line: a malformed one may hold the private key.
+    [[ "$line" == *=* ]] || die "$VPN_CONFIG line $n: expected Key = Value."
+    key="$(trim "${line%%=*}")"
+    value="$(trim "${line#*=}")"
+    lkey="${key,,}"
+    case "$section:$lkey" in
+    interface:address)
+      local a
+      IFS=',' read -ra parts <<<"$value"
+      for a in "${parts[@]}"; do
+        a="$(trim "$a")"
+        [[ -n "$a" ]] && ADDRESSES+=("$a")
+      done
+      ;;
+    interface:mtu) MTU="$value" ;;
+    interface:dns) DNS_SERVERS="$value" ;;
+    interface:privatekey)
+      private_key="$value"
+      printf 'PrivateKey = %s\n' "$value" >>"$WG_CONF"
+      ;;
+    interface:table | interface:preup | interface:postup | interface:predown | interface:postdown | \
+      interface:saveconfig | interface:fwmark | interface:listenport)
+      warn "ignoring $key in $VPN_CONFIG (routing is set up by vpn-exit)"
+      ;;
+    peer:publickey | peer:presharedkey | peer:endpoint | peer:allowedips | peer:persistentkeepalive)
+      [[ "$lkey" == publickey ]] && peer_key=$((peer_key + 1))
+      [[ "$lkey" == endpoint ]] && peer_endpoint=$((peer_endpoint + 1))
+      [[ "$lkey" == allowedips ]] && allowed+=",${value// /}"
+      printf '%s = %s\n' "$key" "$value" >>"$WG_CONF"
+      ;;
+    "":*) die "$VPN_CONFIG line $n: setting before [Interface]." ;;
+    *) die "$VPN_CONFIG line $n: unknown setting in [$section]." ;;
+    esac
+  done <"$VPN_CONFIG"
+
+  [[ -n "$private_key" ]] || die "$VPN_CONFIG: [Interface] has no PrivateKey."
+  ((${#ADDRESSES[@]} > 0)) || die "$VPN_CONFIG: [Interface] has no Address."
+  ((peers > 0 && peer_key == peers && peer_endpoint == peers)) ||
+    die "$VPN_CONFIG: every [Peer] needs a PublicKey and an Endpoint."
+  [[ -z "$MTU" || "$MTU" =~ ^[0-9]+$ ]] || die "$VPN_CONFIG: MTU must be a number."
+  covers_all_ipv4 "$allowed" ||
+    die "$VPN_CONFIG: AllowedIPs must include 0.0.0.0/0 (the whole internet goes through the provider)."
+  ALLOWED_IPS="$allowed"
+}
+
+covers_all_ipv4() {
+  local list=",$1,"
+  [[ "$list" == *",0.0.0.0/0,"* ]] && return 0
+  [[ "$list" == *",0.0.0.0/1,"* && "$list" == *",128.0.0.0/1,"* ]]
+}
+
+covers_all_ipv6() {
+  local list=",$1,"
+  [[ "$list" == *",::/0,"* ]] && return 0
+  [[ "$list" == *",::/1,"* && "$list" == *",8000::/1,"* ]]
+}
+
+check_sysctl() {
+  local name="$1" want="$2" path="/proc/sys/${1//.//}"
+  [[ -r "$path" ]] || return 1
+  [[ "$(cat "$path")" == "$want" ]] && return 0
+  sysctl -qw "$name=$want" 2>/dev/null && [[ "$(cat "$path")" == "$want" ]]
+}
+
+check_settings() {
+  if ! [[ "$VPN_EXIT_RULE_PRIORITY" =~ ^[0-9]+$ ]] || ((VPN_EXIT_RULE_PRIORITY < 2 || VPN_EXIT_RULE_PRIORITY > 104)); then
+    die "VPN_EXIT_RULE_PRIORITY must be between 2 and 104, before NetBird's own rules."
+  fi
+  [[ "$VPN_EXIT_TABLE" =~ ^[0-9]+$ ]] || die "VPN_EXIT_TABLE must be a number."
+  [[ "$VPN_EXIT_FWMARK" =~ ^(0x[0-9a-fA-F]+|[0-9]+)$ ]] || die "VPN_EXIT_FWMARK must be a number."
+}
+
+check_kernel_settings() {
+  check_settings
+  check_sysctl net.ipv4.ip_forward 1 ||
+    die "IPv4 forwarding is off. Set the sysctl net.ipv4.ip_forward=1 on the container (see docker-compose.yml)."
+  local f
+  for f in all default; do
+    [[ "$(cat "/proc/sys/net/ipv4/conf/$f/rp_filter")" != 1 ]] || check_sysctl "net.ipv4.conf.$f.rp_filter" 2 ||
+      die "Strict reverse path filtering is on. Set net.ipv4.conf.all.rp_filter=2 and net.ipv4.conf.default.rp_filter=2."
+  done
+}
+
+create_interface() {
+  ip link del "$VPN_INTERFACE" 2>/dev/null || true
+  if ip link add "$VPN_INTERFACE" type wireguard 2>/dev/null; then
+    TUNNEL_MODE="kernel"
+  elif is_true "$VPN_ALLOW_USERSPACE" && command -v wireguard-go >/dev/null; then
+    [[ -c /dev/net/tun ]] || die "kernel WireGuard is unavailable and /dev/net/tun is missing for wireguard-go."
+    setsid wireguard-go -f "$VPN_INTERFACE" >/dev/null 2>&1 </dev/null &
+    local i
+    for ((i = 0; i < 50; i++)); do
+      [[ -S "/var/run/wireguard/$VPN_INTERFACE.sock" ]] && ip link show "$VPN_INTERFACE" >/dev/null 2>&1 && break
+      sleep 0.1
+    done
+    ((i < 50)) || die "could not start wireguard-go for $VPN_INTERFACE."
+    TUNNEL_MODE="userspace"
+  else
+    die "cannot create a WireGuard interface: load the wireguard kernel module on the host (modprobe wireguard)."
+  fi
+}
+
+set_default_keepalive() {
+  local peer keepalive
+  while read -r peer keepalive; do
+    if [[ "$keepalive" == off ]]; then
+      wg set "$VPN_INTERFACE" peer "$peer" persistent-keepalive "$DEFAULT_KEEPALIVE"
+    fi
+  done < <(wg show "$VPN_INTERFACE" persistent-keepalive)
+}
+
+setconf() {
+  timeout 15 wg setconf "$VPN_INTERFACE" /dev/stdin < <(cat "$WG_CONF")
+}
+
+configure_interface() {
+  setconf || die "could not configure $VPN_INTERFACE."
+  set_default_keepalive
+  HAS_IPV6=false
+  local a
+  for a in "${ADDRESSES[@]}"; do
+    if [[ "$a" == *:* ]]; then
+      if ip -6 address add "$a" dev "$VPN_INTERFACE" 2>/dev/null; then
+        HAS_IPV6=true
+      else
+        warn "could not add the IPv6 address $a: IPv6 through the provider is off."
+      fi
+    else
+      ip -4 address add "$a" dev "$VPN_INTERFACE"
+    fi
+  done
+  covers_all_ipv6 "$ALLOWED_IPS" || HAS_IPV6=false
+  ip link set dev "$VPN_INTERFACE" mtu "${MTU:-1420}" up
+}
+
+ipv6_available() {
+  [[ -e /proc/net/if_inet6 ]] && [[ "$(cat /proc/sys/net/ipv6/conf/all/disable_ipv6 2>/dev/null || echo 1)" == 0 ]]
+}
+
+setup_routing_family() {
+  local family="$1" via_tunnel="$2"
+  ip "$family" route replace unreachable default metric 4294967295 table "$VPN_EXIT_TABLE"
+  if [[ "$via_tunnel" == true ]]; then
+    ip "$family" route replace default dev "$VPN_INTERFACE" metric 0 table "$VPN_EXIT_TABLE"
+  fi
+  while ip "$family" rule del priority "$VPN_EXIT_RULE_PRIORITY" 2>/dev/null; do :; done
+  ip "$family" rule add priority "$VPN_EXIT_RULE_PRIORITY" iif "$NB_INTERFACE_NAME" lookup "$VPN_EXIT_TABLE"
+}
+
+setup_tunnel_rule_family() {
+  local family="$1" priority=$((VPN_EXIT_RULE_PRIORITY - 1))
+  while ip "$family" rule del priority "$priority" 2>/dev/null; do :; done
+  ip "$family" rule add priority "$priority" fwmark "$VPN_EXIT_FWMARK" lookup main
+}
+
+setup_routing() {
+  setup_tunnel_rule_family -4
+  setup_routing_family -4 true
+  if ipv6_available; then
+    setup_tunnel_rule_family -6
+    setup_routing_family -6 "$HAS_IPV6"
+  fi
+}
+
+# setup_firewall: NetBird inserts "accept" rules for its interface at the top
+# of every other table's forward and input chains, which ends evaluation of
+# that chain. So rules that match the NetBird interface live in prerouting and
+# postrouting chains, which it leaves alone.
+setup_firewall() {
+  nft -f - <<EOF
+table inet $NFT_TABLE
+delete table inet $NFT_TABLE
+table inet $NFT_TABLE {
+	chain prerouting {
+		type filter hook prerouting priority filter - 10; policy accept;
+		# Nothing new comes in from the provider, to this machine or the overlay.
+		iifname "$VPN_INTERFACE" ct state != { established, related } counter drop
+		# NetBird's resolver and DNS forwarder here would resolve for peers over
+		# the normal route, outside the provider tunnel.
+		iifname "$NB_INTERFACE_NAME" fib daddr type local meta l4proto { tcp, udp } th dport { 53, 5353, 22054 } counter drop
+	}
+	chain forward {
+		type filter hook forward priority filter - 10; policy accept;
+		# Only NetBird peers use the tunnel, and the local network cannot open
+		# connections into the overlay through this machine.
+		iifname != "$NB_INTERFACE_NAME" oifname "$VPN_INTERFACE" counter drop
+		oifname "$NB_INTERFACE_NAME" ct state != { established, related } counter drop
+	}
+	chain postrouting {
+		type filter hook postrouting priority filter - 10; policy accept;
+		# Kill switch: exit traffic leaves only through the provider tunnel. This
+		# machine's own packets can carry the NetBird interface as input here too;
+		# forwarded ones never have a local source (WireGuard pins peer sources).
+		iifname "$NB_INTERFACE_NAME" oifname != "$VPN_INTERFACE" fib saddr type != local counter drop
+		oifname "$VPN_INTERFACE" tcp flags & (syn | rst) == syn tcp option maxseg size set rt mtu
+		iifname "$VPN_INTERFACE" tcp flags & (syn | rst) == syn tcp option maxseg size set rt mtu
+	}
+	chain nat {
+		type nat hook postrouting priority srcnat; policy accept;
+		oifname "$VPN_INTERFACE" masquerade
+	}
+}
+EOF
+}
+
+json_field() {
+  sed -n 's/.*"'"$2"'"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' <<<"$1" | head -1
+}
+
+location_label() {
+  local LC_ALL=C.UTF-8
+  local code="${1^^}" region="${2:-$3}" city="$3" name text place flag="" i
+  [[ "$code" =~ ^[A-Z]{2}$ ]] || return 0
+  name="$(awk -F'\t' -v c="$code" '$1 == c { print $2 }' "$COUNTRIES_FILE" 2>/dev/null)"
+  [[ "$region" == "District of Columbia" ]] && region="Washington DC"
+  text="${name:-$code}"
+  for place in "$region" "$city"; do
+    place="${place//[^[:alnum:] .\'-]/}"
+    [[ -n "$place" && "$place" != "$text" ]] || continue
+    if ((${#text} + 3 + ${#place} <= 31)); then
+      text+=" - $place"
+      break
+    fi
+  done
+  text="${text:0:31}"
+  text="${text%"${text##*[! ]}"}"
+  for i in 0 1; do
+    flag+="\\xF0\\x9F\\x87\\x$(printf %X $((0xA6 + $(printf %d "'${code:i:1}") - 65)))"
+  done
+  printf '%b %s' "$flag" "$text"
+}
+
+config_country() {
+  local code
+  code="$(sed -nE 's/^#[[:space:]]*([A-Za-z]{2})(-[A-Za-z0-9]+)*#[0-9]+[[:space:]]*$/\1/p' "$VPN_CONFIG" 2>/dev/null | head -1)"
+  code="${code^^}"
+  [[ "$code" == UK ]] && code=GB
+  printf '%s' "$code"
+}
+
+registered_location() {
+  [[ -n "$REGION_CHECK_URL" ]] || return 0
+  local body code
+  body="$(curl -fsS --max-time 10 --interface "$VPN_INTERFACE" "$REGION_CHECK_URL" 2>/dev/null)" || return 0
+  code="$(json_field "$body" country_code)"
+  [[ "$code" =~ ^[A-Za-z]{2}$ ]] || return 0
+  printf '%s\t%s' "${code^^}" "$(json_field "$body" region)"
+}
+
+report_exit_ip() {
+  [[ -n "$EXIT_IP_CHECK_URL" ]] || return 0
+  local body ip label attempt code region city registered reg_code reg_region hint
+  for attempt in 1 2 3 4 5; do
+    if body="$(curl -fsS --max-time 10 --interface "$VPN_INTERFACE" "$EXIT_IP_CHECK_URL" 2>/dev/null)"; then
+      # A JSON lookup (ipinfo.io) also gives the location; a plain one only the IP.
+      ip="$(json_field "$body" ip)"
+      log "exit IP through the provider: ${ip:-$body}"
+      code="$(json_field "$body" country)" region="$(json_field "$body" region)" city="$(json_field "$body" city)"
+      registered="$(registered_location)"
+      IFS=$'\t' read -r reg_code reg_region <<<"$registered"
+      if [[ -n "$reg_code" && "$reg_code" != "${code^^}" ]]; then
+        code="$reg_code" region="$reg_region" city=""
+      elif [[ -z "$reg_code" ]]; then
+        hint="$(config_country)"
+        [[ -n "$hint" && "$hint" != "${code^^}" ]] && code="$hint" region="" city=""
+      fi
+      label="$(location_label "$code" "$region" "$city")"
+      [[ -z "$label" ]] || log "exit location: $label"
+      return 0
+    fi
+    if ((attempt < 5)); then sleep 2; fi
+  done
+  warn "could not reach $EXIT_IP_CHECK_URL through the provider tunnel yet."
+}
+
+cmd_up() {
+  check_kernel_settings
+  parse_config
+  create_interface
+  configure_interface
+  setup_firewall
+  setup_routing
+  local endpoint
+  endpoint="$(wg show "$VPN_INTERFACE" endpoints | awk '{print $2}' | paste -sd ' ')"
+  log "provider tunnel $VPN_INTERFACE up ($TUNNEL_MODE WireGuard, endpoint $endpoint, IPv6 $HAS_IPV6)"
+  [[ -n "$DNS_SERVERS" ]] && log "the provider's DNS servers ($DNS_SERVERS) are reachable through the exit node"
+  log "traffic arriving on $NB_INTERFACE_NAME is routed through $VPN_INTERFACE; the kill switch is on"
+  report_exit_ip
+}
+
+handshake_age() {
+  local newest=0 ts
+  while read -r _ ts; do
+    ((ts > newest)) && newest="$ts"
+  done < <(wg show "$VPN_INTERFACE" latest-handshakes 2>/dev/null)
+  if ((newest == 0)); then
+    echo -1
+  else
+    echo $(($(date +%s) - newest))
+  fi
+}
+
+routing_in_place() {
+  output_has "fwmark $VPN_EXIT_FWMARK" ip -4 rule show priority $((VPN_EXIT_RULE_PRIORITY - 1)) &&
+    output_has "iif $NB_INTERFACE_NAME" ip -4 rule show priority "$VPN_EXIT_RULE_PRIORITY" &&
+    output_has "dev $VPN_INTERFACE" ip -4 route show table "$VPN_EXIT_TABLE" &&
+    nft list table inet "$NFT_TABLE" >/dev/null 2>&1
+}
+
+cmd_watch() {
+  check_settings
+  parse_config
+  local last_reset=0 age now
+  while sleep "$VPN_WATCH_INTERVAL"; do
+    if ! ip link show "$VPN_INTERFACE" >/dev/null 2>&1; then
+      warn "$VPN_INTERFACE disappeared; recreating it."
+      if (cmd_up); then log "$VPN_INTERFACE recreated."; fi
+      continue
+    fi
+    if ! routing_in_place; then
+      warn "routing or kill switch rules were removed; restoring them."
+      HAS_IPV6=false
+      if output_has inet6 ip -6 address show dev "$VPN_INTERFACE" scope global &&
+        covers_all_ipv6 "$ALLOWED_IPS"; then
+        HAS_IPV6=true
+      fi
+      setup_firewall
+      setup_routing
+    fi
+    age="$(handshake_age)"
+    now="$(date +%s)"
+    if ((age < 0 || age > VPN_HANDSHAKE_MAX_AGE)) && ((now - last_reset > VPN_HANDSHAKE_MAX_AGE)); then
+      warn "no handshake with the provider for ${age}s; reapplying the tunnel configuration."
+      # setconf also resolves the endpoint again, in case its address changed.
+      if setconf; then set_default_keepalive; fi
+      last_reset="$now"
+    fi
+  done
+}
+
+cmd_health() {
+  ip link show "$VPN_INTERFACE" up >/dev/null 2>&1 || die "$VPN_INTERFACE is down."
+  routing_in_place || die "routing or kill switch rules are missing."
+  local age
+  age="$(handshake_age)"
+  ((age >= 0 && age <= VPN_HANDSHAKE_MAX_AGE)) || die "no recent handshake with the provider (${age}s)."
+  if ! is_true "$VPN_EXIT_SKIP_NETBIRD_CHECK"; then
+    netbird status --check ready >/dev/null 2>&1 || die "NetBird is not connected."
+  fi
+}
+
+cmd_status() {
+  echo "Provider tunnel:"
+  wg show "$VPN_INTERFACE" 2>/dev/null | sed 's/^/  /' || echo "  $VPN_INTERFACE is down"
+  echo "Last handshake: $(handshake_age)s ago"
+  echo "Routing (traffic from $NB_INTERFACE_NAME):"
+  ip -4 rule show priority "$VPN_EXIT_RULE_PRIORITY" | sed 's/^/  /'
+  ip -4 route show table "$VPN_EXIT_TABLE" | sed 's/^/  /'
+  if ipv6_available; then
+    ip -6 route show table "$VPN_EXIT_TABLE" 2>/dev/null | sed 's/^/  /'
+  fi
+  echo "Kill switch and filters (packets dropped):"
+  nft list table inet "$NFT_TABLE" 2>/dev/null | grep -E "counter.* drop" | sed 's/^[[:space:]]*/  /' ||
+    echo "  missing"
+}
+
+main() {
+  case "${1:-}" in
+  up) cmd_up ;;
+  watch) cmd_watch ;;
+  health) cmd_health ;;
+  status) cmd_status ;;
+  *)
+    echo "Usage: vpn-exit up|watch|health|status" >&2
+    exit 2
+    ;;
+  esac
+}
+
+main "$@"
