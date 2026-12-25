@@ -8,7 +8,9 @@ P="nbxct$$"
 WORK="$(mktemp -d)"
 
 cleanup() {
-  [[ -n "${NB_SETUP_KEY:-}" ]] && "$DOCKER" exec "$P-gw" netbird deregister >/dev/null 2>&1 || true
+  if [[ -n "${NB_SETUP_KEY:-}" ]]; then
+    "$DOCKER" exec "$P-gw" netbird deregister >/dev/null 2>&1 || true
+  fi
   "$DOCKER" rm -f "$P-gw" "$P-provider" >/dev/null 2>&1 || true
   "$DOCKER" network rm "$P" >/dev/null 2>&1 || true
   rm -rf "$WORK"
@@ -93,6 +95,7 @@ echo "PASS: provider tunnel and kill switch up"
 # The NetBird daemon must run with userspace routing off, whatever the env says.
 daemon_env=""
 for ((i = 0; i < 20; i++)); do
+  # shellcheck disable=SC2016 # expanded by the container's shell
   daemon_env="$("$DOCKER" exec "$P-gw" sh -c 'pid=$(pgrep -f "netbird service run" | head -1) && tr "\0" "\n" </proc/$pid/environ' 2>/dev/null || true)"
   [[ -n "$daemon_env" ]] && break
   sleep 0.5
