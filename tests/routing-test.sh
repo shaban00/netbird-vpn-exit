@@ -17,7 +17,7 @@ ns() { nsenter --net="/run/netns/$P-$1" -- "${@:2}"; }
 cleanup() {
   local n
   stop_watch
-  pkill -f "nc -l -k -p 8000" 2>/dev/null || true
+  pkill -f "nc -l -k -p 800" 2>/dev/null || true
   for n in client gw isp provider web; do ip netns del "$P-$n" 2>/dev/null || true; done
   rm -rf "$WORK"
 }
@@ -109,6 +109,10 @@ printf 'HTTP/1.0 204 No Content\r\n\r\n'
 EOF
   chmod +x "$WORK/http204"
   ns web nc -l -k -p 8000 -e "$WORK/http204" >/dev/null 2>&1 &
+  printf '{\n    "ip": "198.51.100.7",\n    "success": true,\n    "country": "Ghana",\n    "country_code": "GH",\n    "region": "Greater Accra",\n    "city": "Accra"\n}\n' >"$WORK/ipwho.json"
+  printf '%s' '{"success":false,"message":"rate limited"}' >"$WORK/ipwho-fail.json"
+  serve 8002 "$WORK/ipwho.json"
+  serve 8003 "$WORK/ipwho-fail.json"
   ns isp ip addr add 203.0.113.1/24 dev i-web
   ns isp ip addr add 2001:db8:3::1/64 dev i-web nodad
 
@@ -234,6 +238,24 @@ netbird_exit_route_on_gw() {
   done
 }
 
+serve() {
+  cat >"$WORK/serve-$1" <<EOF
+#!/bin/sh
+cr="\$(printf '\\r')"
+while IFS= read -r line && [ "\$line" != "\$cr" ] && [ -n "\$line" ]; do :; done
+printf 'HTTP/1.0 200 OK\\r\\n\\r\\n'
+cat "$2"
+EOF
+  chmod +x "$WORK/serve-$1"
+  ns web nc -l -k -p "$1" -e "$WORK/serve-$1" >/dev/null 2>&1 &
+}
+
+lookup() {
+  # shellcheck disable=SC2016 # expanded by the inner shell
+  ns gw env VPN_CONFIG="$WORK/wg.conf" VPN_EXIT_STATE_DIR="$WORK/state" EXIT_IP_CHECK_URL="$1" REGION_CHECK_URL="$2" \
+    bash -c 'source "$1"; report_exit_ip' lookup "$VPN_EXIT" 2>&1
+}
+
 no_leak() { [[ "$(web_count from-gateway)" -eq 0 && "$(web_count from-gateway-v6)" -eq 0 && "$(web_count from-overlay)" -eq 0 ]]; }
 
 run_vpn_exit_raw() {
@@ -297,6 +319,15 @@ main() {
     pass "the gateway's own traffic goes out directly" || fail "the gateway's own traffic did not go out directly"
 
   if run_vpn_exit health; then pass "health check passes"; else fail "health check fails with a working tunnel"; fi
+
+  out="$(lookup http://203.0.113.10:8001/ http://203.0.113.10:8002/)"
+  [[ "$out" == *"using http://203.0.113.10:8002/"* && "$out" == *"exit IP through the provider: 198.51.100.7"* &&
+    "$out" == *"exit location: 🇬🇭 Ghana - Greater Accra"* ]] &&
+    pass "the exit IP and location come from the region lookup when the IP lookup fails" ||
+    fail "the region lookup did not stand in for the IP lookup: $out"
+  out="$(lookup http://203.0.113.10:8001/ http://203.0.113.10:8003/)"
+  [[ "$out" == *"could not reach http://203.0.113.10:8001/ or http://203.0.113.10:8003/"* && "$out" != *"exit IP"* ]] &&
+    pass "a failed region lookup is reported, not used" || fail "a failed region lookup was used: $out"
 
   ns provider sysctl -qw net.ipv4.ip_forward=0
   out="$(run_vpn_exit health 2>&1)" && fail "health check passes when the provider forwards nothing" || {

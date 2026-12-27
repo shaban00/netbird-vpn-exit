@@ -108,10 +108,17 @@ for ((i = 0; i < 30; i++)); do
   logged "exit IP through the provider:|could not reach" && break
   sleep 1
 done
-logged "exit IP through the provider:" ||
-  fail "the exit IP was not reachable through the provider tunnel."
+for ((i = 0; i < 5; i++)); do
+  out="$("$DOCKER" exec -e VPN_EXIT_SKIP_NETBIRD_CHECK=true "$P-gw" vpn-exit health 2>&1)" && break
+  sleep 3
+done
+[[ -z "$out" ]] || fail "the internet was not reachable through the provider tunnel: $out"
 echo "PASS: internet reachable through the provider tunnel"
-# The lookup service is outside our control, so a miss is reported, not failed.
+# The lookup services are outside our control (and rate limit shared IPs), so a miss
+# is reported, not failed.
+if logged "exit IP through the provider:"; then echo "PASS: exit IP logged"; else
+  echo "NOTE: no exit IP logged; the lookup service may be rate limiting this IP."
+fi
 if logged "exit location: "; then echo "PASS: exit location logged for the route name"; else
   echo "NOTE: no exit location logged; add falls back to asking for a route name."
 fi

@@ -337,30 +337,46 @@ registered_location() {
   printf '%s\t%s' "${code^^}" "$(json_field "$body" region)"
 }
 
+# fetch_through_tunnel URL TRIES: prints the body of the first successful request.
+fetch_through_tunnel() {
+  local attempt
+  for ((attempt = 1; attempt <= $2; attempt++)); do
+    curl -fsS --max-time 10 --interface "$VPN_INTERFACE" "$1" 2>/dev/null && return 0
+    if ((attempt < $2)); then sleep 2; fi
+  done
+  return 1
+}
+
+# Shared VPN server IPs often hit ipinfo.io's rate limit, so REGION_CHECK_URL
+# (ipwho.is) stands in for both the IP and the location when it refuses.
 report_exit_ip() {
   [[ -n "$EXIT_IP_CHECK_URL" ]] || return 0
-  local body ip label attempt code region city registered reg_code reg_region hint
-  for attempt in 1 2 3 4 5; do
-    if body="$(curl -fsS --max-time 10 --interface "$VPN_INTERFACE" "$EXIT_IP_CHECK_URL" 2>/dev/null)"; then
-      # A JSON lookup (ipinfo.io) also gives the location; a plain one only the IP.
-      ip="$(json_field "$body" ip)"
-      log "exit IP through the provider: ${ip:-$body}"
-      code="$(json_field "$body" country)" region="$(json_field "$body" region)" city="$(json_field "$body" city)"
-      registered="$(registered_location)"
-      IFS=$'\t' read -r reg_code reg_region <<<"$registered"
-      if [[ -n "$reg_code" && "$reg_code" != "${code^^}" ]]; then
-        code="$reg_code" region="$reg_region" city=""
-      elif [[ -z "$reg_code" ]]; then
-        hint="$(config_country)"
-        [[ -n "$hint" && "$hint" != "${code^^}" ]] && code="$hint" region="" city=""
-      fi
-      label="$(location_label "$code" "$region" "$city")"
-      [[ -z "$label" ]] || log "exit location: $label"
-      return 0
+  local body ip code region city registered reg_code reg_region hint
+  if body="$(fetch_through_tunnel "$EXIT_IP_CHECK_URL" 5)"; then
+    # A JSON lookup (ipinfo.io) also gives the location; a plain one only the IP.
+    ip="$(json_field "$body" ip)"
+    code="$(json_field "$body" country)" region="$(json_field "$body" region)" city="$(json_field "$body" city)"
+    registered="$(registered_location)"
+    IFS=$'\t' read -r reg_code reg_region <<<"$registered"
+    if [[ -n "$reg_code" && "$reg_code" != "${code^^}" ]]; then
+      code="$reg_code" region="$reg_region" city=""
+    elif [[ -z "$reg_code" ]]; then
+      hint="$(config_country)"
+      [[ -n "$hint" && "$hint" != "${code^^}" ]] && code="$hint" region="" city=""
     fi
-    if ((attempt < 5)); then sleep 2; fi
-  done
-  warn "could not reach $EXIT_IP_CHECK_URL through the provider tunnel yet."
+  elif [[ -n "$REGION_CHECK_URL" ]] && body="$(fetch_through_tunnel "$REGION_CHECK_URL" 3)" &&
+    [[ "$body" =~ \"success\"[[:space:]]*:[[:space:]]*true ]]; then
+    log "$EXIT_IP_CHECK_URL did not answer; using $REGION_CHECK_URL"
+    ip="$(json_field "$body" ip)"
+    code="$(json_field "$body" country_code)" region="$(json_field "$body" region)" city="$(json_field "$body" city)"
+  else
+    warn "could not reach $EXIT_IP_CHECK_URL${REGION_CHECK_URL:+ or $REGION_CHECK_URL} through the provider tunnel yet."
+    return 0
+  fi
+  log "exit IP through the provider: ${ip:-$body}"
+  local label
+  label="$(location_label "$code" "$region" "$city")"
+  [[ -z "$label" ]] || log "exit location: $label"
 }
 
 cmd_up() {
@@ -471,4 +487,5 @@ main() {
   esac
 }
 
-main "$@"
+# Sourced by tests for its functions; run as a command otherwise.
+[[ "${BASH_SOURCE[0]}" != "$0" ]] || main "$@"

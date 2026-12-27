@@ -93,7 +93,7 @@ Set in `.env`:
 | `VPN_ALLOW_USERSPACE`   | `true`                   | Use wireguard-go when the host has no WireGuard kernel module.           |
 | `VPN_HEALTH_URL`        | `https://1.1.1.1/cdn-cgi/trace` | Fetched through the tunnel by each health check. Empty to skip. |
 | `EXIT_IP_CHECK_URL`     | `https://ipinfo.io/json` | Logs the exit IP and location at start (names the route). Empty to skip. |
-| `REGION_CHECK_URL`      | `https://ipwho.is/`      | Registry-based location, which wins when it names another country than `EXIT_IP_CHECK_URL` (a server hosted outside the country it is sold as). Empty to skip. |
+| `REGION_CHECK_URL`      | `https://ipwho.is/`      | Registry-based location, which wins when it names another country than `EXIT_IP_CHECK_URL` (a server hosted outside the country it is sold as). Also stands in for `EXIT_IP_CHECK_URL` when that refuses, as ipinfo.io often does for shared VPN IPs. Empty to skip. |
 | `VPN_EXIT_TABLE`        | `51820`                  | Routing table for client traffic.                                        |
 | `VPN_EXIT_RULE_PRIORITY`| `100`                    | Policy rule priority, 2 to 104: before NetBird's own rules (105, 110). The tunnel's mark rule uses this minus one. |
 | `VPN_EXIT_FWMARK`       | `0x51820`                | Firewall mark on the provider tunnel's own packets.                      |
