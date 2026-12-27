@@ -21,6 +21,7 @@ VPN_HANDSHAKE_MAX_AGE="${VPN_HANDSHAKE_MAX_AGE:-300}"
 VPN_WATCH_INTERVAL="${VPN_WATCH_INTERVAL:-30}"
 VPN_ALLOW_USERSPACE="${VPN_ALLOW_USERSPACE:-true}"
 EXIT_IP_CHECK_URL="${EXIT_IP_CHECK_URL-https://ipinfo.io/json}"
+VPN_HEALTH_URL="${VPN_HEALTH_URL-https://1.1.1.1/cdn-cgi/trace}"
 REGION_CHECK_URL="${REGION_CHECK_URL-https://ipwho.is/}"
 COUNTRIES_FILE=/usr/local/share/vpn-exit/countries
 VPN_EXIT_SKIP_NETBIRD_CHECK="${VPN_EXIT_SKIP_NETBIRD_CHECK:-false}"
@@ -433,6 +434,10 @@ cmd_health() {
   local age
   age="$(handshake_age)"
   ((age >= 0 && age <= VPN_HANDSHAKE_MAX_AGE)) || die "no recent handshake with the provider (${age}s)."
+  if [[ -n "$VPN_HEALTH_URL" ]]; then
+    curl -fsS -o /dev/null --max-time 10 --interface "$VPN_INTERFACE" "$VPN_HEALTH_URL" 2>/dev/null ||
+      die "no internet through the provider tunnel ($VPN_HEALTH_URL)."
+  fi
   if ! is_true "$VPN_EXIT_SKIP_NETBIRD_CHECK"; then
     netbird status --check ready >/dev/null 2>&1 || die "NetBird is not connected."
   fi

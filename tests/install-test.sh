@@ -26,7 +26,7 @@ pty_add() {
     sleep 1; printf '\r'
     sleep 8
   } | env -i PATH="$WORK/bin:$PATH" HOME="$WORK" TERM=xterm TMPDIR="$WORK/tmp" STUB_LOG="$WORK/stub.log" \
-    VPN_EXIT_DIR="$WORK/opt" VPN_EXIT_CLI_PATH="$CLI" NB_SETUP_KEY="$KEY" \
+    VPN_EXIT_DIR="$WORK/opt" VPN_EXIT_CLI_PATH="$CLI" VPN_EXIT_SYSTEMD_DIR="$WORK/systemd" NB_SETUP_KEY="$KEY" \
     NB_MANAGEMENT_URL=https://netbird.example.com script -qec "bash $ROOT/install.sh add" /dev/null >"$WORK/pty-$1.out" 2>&1 || true
 }
 
@@ -70,7 +70,22 @@ if [[ "$1" == compose ]]; then
   esac
   exit 0
 fi
-[[ "$1" == inspect ]] && { echo healthy; exit 0; }
+if [[ "$1" == inspect ]]; then
+  health="$(cat "$(dirname "$log")/health" 2>/dev/null || echo healthy)"
+  if [[ "$3" == *compose.project* ]]; then
+    for id in "${@:4}"; do echo "netbird-vpn-exit-${id#stub-} $health"; done
+  else
+    echo "$health"
+  fi
+  exit 0
+fi
+if [[ "$1" == ps ]]; then
+  for d in "$VPN_EXIT_DIR"/*/; do
+    [[ -f "$d/docker-compose.yml" ]] && echo "netbird-vpn-exit-$(basename "$d") stub-$(basename "$d")"
+  done
+  exit 0
+fi
+[[ "$1" == exec ]] && exec "$0" compose -f none -p direct exec "${@:2}"
 exit 0
 EOF
   cp "$ROOT/install.sh" "$WORK/release-install.sh"
@@ -114,11 +129,23 @@ case "$method $path" in
 "POST /setup-keys") n="$(count keys)" && reply 200 "{\"auto_groups\":[],\"expires\":\"$(date -u -d '+30 days' +%FT%TZ)\",\"id\":\"sk$n\",\"key\":\"API-KEY-000$n\",\"name\":\"k\"}" ;;
 "GET /peers?ip=100.92.0.5") reply 200 '[{"connected":true,"groups":[{"id":"grp-all","name":"All"}],"hostname":"h","id":"peer-123","ip":"100.92.0.5"}]' ;;
 "POST /exit-nodes") n="$(count exits)" && reply 200 "{\"auto_apply\":false,\"enabled\":true,\"id\":\"exit-$n\",\"name\":\"n\",\"peers\":[{\"enabled\":true,\"metric\":100,\"peer_id\":\"peer-123\"}]}" ;;
+"GET /exit-nodes/exit-"*)
+  e="$(cat "$dir/enabled-${path##*/}" 2>/dev/null || echo true)"
+  reply 200 "{\"auto_apply\":false,\"description\":\"d\",\"enabled\":$e,\"id\":\"${path##*/}\",\"name\":\"n\",\"peers\":[{\"enabled\":true,\"metric\":100,\"peer_id\":\"peer-123\"}]}" ;;
+"PUT /exit-nodes/exit-"*)
+  grep -o '"enabled":[a-z]*' <<<"${data%%\"peers\"*}" | cut -d: -f2 >"$dir/enabled-${path##*/}"
+  reply 200 "$data" ;;
 "DELETE /exit-nodes/"* | "DELETE /peers/"*) reply 200 '{}' ;;
 esac
 reply 404 '{"message":"not found"}'
 EOF
-  chmod +x "$WORK/bin/docker" "$WORK/bin/curl" "$WORK/bin/api"
+  cat >"$WORK/bin/systemctl" <<'EOF'
+#!/usr/bin/env bash
+echo "systemctl $*" >>"$STUB_LOG"
+[[ "$1" == is-system-running ]] && echo running
+exit 0
+EOF
+  chmod +x "$WORK/bin/docker" "$WORK/bin/curl" "$WORK/bin/api" "$WORK/bin/systemctl"
 
   cat >"$WORK/src/proton-us.conf" <<'EOF'
 [Interface]
@@ -141,13 +168,13 @@ EOF
 install() {
   local script="$1"
   shift
-  env -i PATH="$WORK/bin:$PATH" HOME="$WORK" STUB_LOG="$WORK/stub.log" VPN_EXIT_DIR="$WORK/opt" VPN_EXIT_CLI_PATH="$CLI" \
+  env -i PATH="$WORK/bin:$PATH" HOME="$WORK" STUB_LOG="$WORK/stub.log" VPN_EXIT_DIR="$WORK/opt" VPN_EXIT_CLI_PATH="$CLI" VPN_EXIT_SYSTEMD_DIR="$WORK/systemd" \
     NETBIRD_NON_INTERACTIVE=true VPN_EXIT_CONFIG="$WORK/src/proton-us.conf" NB_SETUP_KEY="$KEY" \
     NB_MANAGEMENT_URL=https://netbird.example.com "$@" bash "$script" add </dev/null >"$WORK/out" 2>&1
 }
 
 cli() { # cli ARGS...: runs the installed netbird-vpn-exit command from /.
-  (cd / && env -i PATH="$WORK/bin:$PATH" STUB_LOG="$WORK/stub.log" VPN_EXIT_DIR="$WORK/opt" VPN_EXIT_CLI_PATH="$CLI" \
+  (cd / && env -i PATH="$WORK/bin:$PATH" STUB_LOG="$WORK/stub.log" VPN_EXIT_DIR="$WORK/opt" VPN_EXIT_CLI_PATH="$CLI" VPN_EXIT_SYSTEMD_DIR="$WORK/systemd" \
     NETBIRD_NON_INTERACTIVE=true "$CLI" "$@" </dev/null >"$WORK/out" 2>&1)
 }
 
@@ -156,14 +183,14 @@ mode() { stat -c %a "$1"; }
 # api_add ARGS...: a non-interactive add against the fake API, in its own base directory.
 api_add() {
   : >"$WORK/stub.log"
-  env -i PATH="$WORK/bin:$PATH" HOME="$WORK" STUB_LOG="$WORK/stub.log" VPN_EXIT_DIR="$WORK/api-opt" VPN_EXIT_CLI_PATH="$CLI" \
+  env -i PATH="$WORK/bin:$PATH" HOME="$WORK" STUB_LOG="$WORK/stub.log" VPN_EXIT_DIR="$WORK/api-opt" VPN_EXIT_CLI_PATH="$CLI" VPN_EXIT_SYSTEMD_DIR="$WORK/systemd" \
     NETBIRD_NON_INTERACTIVE=true VPN_EXIT_CONFIG="$WORK/src/proton-us.conf" \
     NB_MANAGEMENT_URL=https://netbird.example.com "$@" bash "$ROOT/install.sh" add </dev/null >"$WORK/out" 2>&1
 }
 
 # api_cli ENV... COMMAND: runs a command against the fake API's base directory.
 api_cli() {
-  env -i PATH="$WORK/bin:$PATH" STUB_LOG="$WORK/stub.log" VPN_EXIT_DIR="$WORK/api-opt" VPN_EXIT_CLI_PATH="$CLI" \
+  env -i PATH="$WORK/bin:$PATH" STUB_LOG="$WORK/stub.log" VPN_EXIT_DIR="$WORK/api-opt" VPN_EXIT_CLI_PATH="$CLI" VPN_EXIT_SYSTEMD_DIR="$WORK/systemd" \
     NETBIRD_NON_INTERACTIVE=true "${@:1:$#-1}" bash "$ROOT/install.sh" "${@: -1}" </dev/null >"$WORK/out" 2>&1
 }
 
@@ -217,7 +244,9 @@ api_tests() {
     grep -q "Saved the new access token for https://netbird.example.com" "$WORK/out" && ! grep -q new-token "$WORK/out" &&
     pass "update-token saves the new token privately and keeps the setup key" || fail "update-token did not save the token as expected"
 
-  (cd / && env -i PATH="$WORK/bin:$PATH" STUB_LOG="$WORK/stub.log" VPN_EXIT_DIR="$WORK/api-opt" VPN_EXIT_CLI_PATH="$CLI" \
+  monitor_tests
+
+  (cd / && env -i PATH="$WORK/bin:$PATH" STUB_LOG="$WORK/stub.log" VPN_EXIT_DIR="$WORK/api-opt" VPN_EXIT_CLI_PATH="$CLI" VPN_EXIT_SYSTEMD_DIR="$WORK/systemd" \
     NETBIRD_NON_INTERACTIVE=true bash "$ROOT/install.sh" remove api1 </dev/null >"$WORK/out" 2>&1)
   grep -q "^DELETE /exit-nodes/exit-1 " "$api/calls" && grep -q "^DELETE /peers/peer-123 " "$api/calls" &&
     grep -q "its exit node (United Kingdom - England) and its peer" "$WORK/out" && [[ ! -e "$WORK/api-opt/api1" ]] &&
@@ -227,10 +256,49 @@ api_tests() {
   }
 }
 
+monitor_tests() {
+  local api="$WORK/api" i
+  grep -q "^ExecStart=$CLI monitor$" "$WORK/systemd/netbird-vpn-exit-monitor.service" &&
+    grep -q "^OnUnitActiveSec=1min$" "$WORK/systemd/netbird-vpn-exit-monitor.timer" &&
+    grep -q "^systemctl enable --now netbird-vpn-exit-monitor.timer$" "$WORK/stub.log" &&
+    pass "add with a token installs the monitor timer" || fail "the monitor timer was not installed"
+
+  echo false >"$api/enabled-exit-2"
+  api_cli monitor
+  [[ ! -e "$WORK/api-opt/api1/auto-disabled" ]] && ! grep -q "^PUT " "$api/calls" &&
+    pass "monitor leaves healthy exit nodes alone" || fail "monitor changed a healthy exit node"
+
+  echo unhealthy >"$WORK/health"
+  api_cli monitor
+  grep -q '^PUT /exit-nodes/exit-1 {"auto_apply":false,"description":"d","enabled":false,"id":"exit-1","name":"n","peers":\[{"enabled":true,' "$api/calls" &&
+    [[ -e "$WORK/api-opt/api1/auto-disabled" ]] && grep -q "api1: unhealthy; disabled its exit node" "$WORK/out" &&
+    pass "monitor disables an unhealthy exit node, changing only its own enabled field" || {
+    fail "monitor did not disable the unhealthy exit node"
+    cat "$WORK/out"
+  }
+  ! grep -q "^PUT /exit-nodes/exit-2" "$api/calls" && [[ ! -e "$WORK/api-opt/api2/auto-disabled" ]] &&
+    pass "monitor leaves an exit node turned off by hand alone" || fail "monitor touched an exit node turned off by hand"
+  api_cli list
+  grep -q "^api1 .*unhealthy (off)" "$WORK/out" && grep -q "^(off): disabled in NetBird while unhealthy" "$WORK/out" &&
+    pass "list marks exit nodes the monitor turned off" || fail "list does not mark disabled exit nodes"
+
+  echo healthy >"$WORK/health"
+  for ((i = 1; i < 3; i++)); do api_cli monitor; done
+  [[ "$(cat "$api/enabled-exit-1")" == false ]] &&
+    pass "monitor waits for several healthy checks before enabling" || fail "monitor enabled the exit node too soon"
+  api_cli monitor
+  [[ "$(cat "$api/enabled-exit-1")" == true && "$(cat "$api/enabled-exit-2")" == false ]] &&
+    [[ ! -e "$WORK/api-opt/api1/auto-disabled" ]] && grep -q "api1: healthy again; enabled its exit node." "$WORK/out" &&
+    pass "monitor enables the exit node once healthy, and only the ones it disabled" || {
+    fail "monitor did not enable the recovered exit node"
+    cat "$WORK/out"
+  }
+}
+
 main() {
   setup
 
-  env -i PATH="$WORK/bin:$PATH" STUB_LOG="$WORK/stub.log" VPN_EXIT_DIR="$WORK/opt" VPN_EXIT_CLI_PATH="$CLI" \
+  env -i PATH="$WORK/bin:$PATH" STUB_LOG="$WORK/stub.log" VPN_EXIT_DIR="$WORK/opt" VPN_EXIT_CLI_PATH="$CLI" VPN_EXIT_SYSTEMD_DIR="$WORK/systemd" \
     bash "$ROOT/install.sh" </dev/null >"$WORK/out" 2>&1 || true
   [[ -x "$CLI" && ! -e "$WORK/opt" && ! -s "$WORK/stub.log" ]] && grep -q "sudo netbird-vpn-exit add" "$WORK/out" &&
     pass "install.sh with no arguments only installs the command" || fail "install.sh with no arguments did more than install"
@@ -324,7 +392,7 @@ main() {
   mkdir -p "$WORK/tmp"
   sed 's/$/\r/' "$WORK/src/proton-us.conf" |
     env -i PATH="$WORK/bin:$PATH" HOME="$WORK" TMPDIR="$WORK/tmp" STUB_LOG="$WORK/stub.log" VPN_EXIT_DIR="$WORK/opt" \
-      VPN_EXIT_CLI_PATH="$CLI" NETBIRD_NON_INTERACTIVE=true VPN_EXIT_CONFIG=- VPN_EXIT_NAME=piped NB_SETUP_KEY="$KEY" \
+      VPN_EXIT_CLI_PATH="$CLI" VPN_EXIT_SYSTEMD_DIR="$WORK/systemd" NETBIRD_NON_INTERACTIVE=true VPN_EXIT_CONFIG=- VPN_EXIT_NAME=piped NB_SETUP_KEY="$KEY" \
       NB_MANAGEMENT_URL=https://netbird.example.com bash "$ROOT/install.sh" add >"$WORK/out" 2>&1 || cat "$WORK/out"
   cmp -s "$WORK/opt/piped/wg.conf" "$WORK/src/proton-us.conf" && [[ -z "$(ls -A "$WORK/tmp")" ]] &&
     pass "a config piped on stdin is installed and its temporary copy removed" ||
@@ -354,7 +422,7 @@ main() {
   row_port="$(grep "^us-ga-354 " "$WORK/out" | head -1)"
   [[ "$header" == "NAME"*PEER*PROVIDER*PORT*STATUS*CONNECTIONS*"ROUTE NAME" ]] &&
     grep -q "^proton-us .*51820/udp .*healthy  1 direct, 1 relayed  United Kingdom - England$" "$WORK/out" &&
-    grep -q "^second .*51821/udp " "$WORK/out" && grep -q "^Open UDP 51820-51828 inbound" "$WORK/out" &&
+    grep -q "^second .*51821/udp " "$WORK/out" && grep -q "^Opening UDP 51820-51828 lets clients" "$WORK/out" &&
     [[ "$(awk 'NR==1{print index($0,"PORT")}' "$WORK/out")" == "$(awk -v r="$row_port" 'BEGIN{print index(r,"/udp")-5}')" ]] &&
     pass "list shows each exit node's port in aligned columns" || {
     fail "list output is wrong"
@@ -400,7 +468,7 @@ main() {
 
   { cat "$ROOT/docker-compose.yml"; echo "# old release"; } >"$dir/docker-compose.yml"
   : >"$WORK/stub.log"
-  (cd / && env -i PATH="$WORK/bin:$PATH" STUB_LOG="$WORK/stub.log" VPN_EXIT_DIR="$WORK/opt" VPN_EXIT_CLI_PATH="$CLI" \
+  (cd / && env -i PATH="$WORK/bin:$PATH" STUB_LOG="$WORK/stub.log" VPN_EXIT_DIR="$WORK/opt" VPN_EXIT_CLI_PATH="$CLI" VPN_EXIT_SYSTEMD_DIR="$WORK/systemd" \
     NETBIRD_NON_INTERACTIVE=true VPN_EXIT_COMPOSE_URL=https://example.com/missing.yml "$CLI" update </dev/null >"$WORK/out" 2>&1) &&
     fail "update succeeded without a compose file"
   grep -q "# old release" "$dir/docker-compose.yml" && ! grep -q "^compose " "$WORK/stub.log" &&

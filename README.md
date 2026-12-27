@@ -21,7 +21,7 @@ The container runs the official NetBird client plus a second WireGuard interface
 - Nothing but NetBird peers can use the tunnel. New connections from the provider side, or from the exit node's own network into the overlay, are dropped.
 - The exit node's own traffic (NetBird management, signal, relay) uses the host's normal route, so the peer stays online when the provider is down. The provider tunnel's packets carry a firewall mark that keeps them on that route even if NetBird later routes the exit node's own traffic somewhere else.
 - A watch loop recreates the provider tunnel and restores the rules if they disappear, and reapplies the config when the handshake goes stale.
-- The health check fails when the provider handshake is older than 5 minutes, the routing rules are missing, or NetBird is not connected.
+- The health check fails when the provider handshake is older than 5 minutes, the internet is not reachable through the tunnel, the routing rules are missing, or NetBird is not connected.
 
 ## Quick start
 
@@ -54,6 +54,8 @@ sudo netbird-vpn-exit update [NAME]    # update the command, image and compose f
 sudo netbird-vpn-exit remove NAME      # stop and delete, with its exit node and peer in NetBird
 sudo netbird-vpn-exit update-token     # replace the saved access token when it expires
 ```
+
+With a saved access token, a systemd timer (`netbird-vpn-exit-monitor.timer`) checks every minute. An unhealthy exit node is disabled in NetBird, which removes it from clients' exit node lists, and enabled again after 3 healthy minutes. `list` marks it `(off)` meanwhile. Exit nodes you turn off yourself stay off. 
 
 Each exit node lives in `/opt/netbird-vpn-exit/<name>/` with its `docker-compose.yml`, `.env` and `wg.conf`. Each gets its own UDP port, starting at 51820.
 
@@ -89,6 +91,7 @@ Set in `.env`:
 | `NB_HOST_PORT`          | `51820`                  | Host UDP port for direct peer connections. One per exit node on a host.  |
 | `VPN_HANDSHAKE_MAX_AGE` | `300`                    | Seconds without a provider handshake before the tunnel counts as down.   |
 | `VPN_ALLOW_USERSPACE`   | `true`                   | Use wireguard-go when the host has no WireGuard kernel module.           |
+| `VPN_HEALTH_URL`        | `https://1.1.1.1/cdn-cgi/trace` | Fetched through the tunnel by each health check. Empty to skip. |
 | `EXIT_IP_CHECK_URL`     | `https://ipinfo.io/json` | Logs the exit IP and location at start (names the route). Empty to skip. |
 | `REGION_CHECK_URL`      | `https://ipwho.is/`      | Registry-based location, which wins when it names another country than `EXIT_IP_CHECK_URL` (a server hosted outside the country it is sold as). Empty to skip. |
 | `VPN_EXIT_TABLE`        | `51820`                  | Routing table for client traffic.                                        |
@@ -102,10 +105,11 @@ The provider config must route everything: `AllowedIPs` has to cover `0.0.0.0/0`
 ## Trade-offs
 
 - **Speed.** Traffic takes two WireGuard hops, and the exit node's link carries everything twice. Put it near both your users and the provider server, on a host with good upload (a server, not a home connection).
-- **Open the UDP port.** Allow `NB_HOST_PORT` (51820 for the first exit node) in the host firewall and cloud security group. Without it, clients reach the exit node through a NetBird relay, which in testing cut throughput by about 5x. Check with `netbird status -d` on a client: the exit node should show `Connection type: P2P`.
+- **The UDP port.** Opening `NB_HOST_PORT` (51820 for the first exit node) in the cloud firewall lets clients on strict networks (symmetric NAT) connect directly. Most clients connect directly without it, because the exit node sends first and the firewall lets the replies in. A client that can't falls back to a NetBird relay, which in testing cut throughput by about 5x. Check with `netbird status -d` on a client: the exit node should show `Connection type: P2P`. Phones on mobile data may still drop to the relay, since carriers and iOS let idle direct connections lapse.
 - **Provider terms.** Some providers limit simultaneous devices or forbid sharing an account. One exit node counts as one device.
 - **No port forwarding.** Inbound connections from the provider side are dropped.
 - **Exit node only.** The kill switch drops everything else a routing peer would forward, so don't make this peer the routing peer for other networks or resources.
 - **No userspace forwarding.** The entrypoint always sets `NB_DISABLE_USERSPACE_ROUTING=true`, whatever `.env` says, so NetBird drops exit traffic rather than forwarding it in userspace past the kill switch. `NB_USE_NETSTACK_MODE` is refused.
 - **Who can use it.** Everyone in the exit node policy's source groups sends traffic out under your provider account. Limit the groups, and check your provider's terms on sharing.
 - **Provider configs expire.** Some providers rotate keys or servers. When a server goes away, the health check fails; replace `wg.conf` and restart.
+- **Disabled means unprotected.** When the monitor disables an exit node, clients that had it selected lose it and their traffic goes out directly, over their own connection, until they pick another one.

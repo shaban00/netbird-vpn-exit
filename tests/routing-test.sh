@@ -17,6 +17,7 @@ ns() { nsenter --net="/run/netns/$P-$1" -- "${@:2}"; }
 cleanup() {
   local n
   stop_watch
+  pkill -f "nc -l -k -p 8000" 2>/dev/null || true
   for n in client gw isp provider web; do ip netns del "$P-$n" 2>/dev/null || true; done
   rm -rf "$WORK"
 }
@@ -100,6 +101,14 @@ setup() {
   ns web ip route add default via 203.0.113.1
   ns web ip addr add 2001:db8:3::10/64 dev eth0 nodad
   ns web ip -6 route add default via 2001:db8:3::1
+  cat >"$WORK/http204" <<'EOF'
+#!/bin/sh
+cr="$(printf '\r')"
+while IFS= read -r line && [ "$line" != "$cr" ] && [ -n "$line" ]; do :; done
+printf 'HTTP/1.0 204 No Content\r\n\r\n'
+EOF
+  chmod +x "$WORK/http204"
+  ns web nc -l -k -p 8000 -e "$WORK/http204" >/dev/null 2>&1 &
   ns isp ip addr add 203.0.113.1/24 dev i-web
   ns isp ip addr add 2001:db8:3::1/64 dev i-web nodad
 
@@ -229,7 +238,7 @@ no_leak() { [[ "$(web_count from-gateway)" -eq 0 && "$(web_count from-gateway-v6
 
 run_vpn_exit_raw() {
   ns gw env PATH="${SHIM:+$SHIM:}$PATH" VPN_EXIT_RULE_PRIORITY="${VPN_EXIT_RULE_PRIORITY:-100}" VPN_CONFIG="${CONFIG:-$WORK/wg.conf}" VPN_EXIT_STATE_DIR="$WORK/state" \
-    EXIT_IP_CHECK_URL="" VPN_EXIT_SKIP_NETBIRD_CHECK=true VPN_WATCH_INTERVAL=1 "$VPN_EXIT" "$@"
+    EXIT_IP_CHECK_URL="" VPN_HEALTH_URL="${VPN_HEALTH_URL-http://203.0.113.10:8000/}" VPN_EXIT_SKIP_NETBIRD_CHECK=true VPN_WATCH_INTERVAL=1 "$VPN_EXIT" "$@"
 }
 
 netbird_accepts() {
@@ -263,7 +272,7 @@ warm_up() {
 }
 
 main() {
-  local i
+  local i out
   setup
   warm_up
   run_vpn_exit up
@@ -288,6 +297,14 @@ main() {
     pass "the gateway's own traffic goes out directly" || fail "the gateway's own traffic did not go out directly"
 
   if run_vpn_exit health; then pass "health check passes"; else fail "health check fails with a working tunnel"; fi
+
+  ns provider sysctl -qw net.ipv4.ip_forward=0
+  out="$(run_vpn_exit health 2>&1)" && fail "health check passes when the provider forwards nothing" || {
+    [[ "$out" == *"no internet through the provider tunnel"* ]] &&
+      pass "health check fails when the provider forwards nothing" ||
+      fail "health check failed for another reason: $out"
+  }
+  ns provider sysctl -qw net.ipv4.ip_forward=1
 
   ns isp nft reset counters >/dev/null
   reaches client 192.0.2.1 || true

@@ -18,6 +18,9 @@ CLI_NAME="netbird-vpn-exit"
 CLI_PATH="${VPN_EXIT_CLI_PATH:-/usr/local/bin/$CLI_NAME}"
 DEFAULT_MANAGEMENT_URL="https://api.netbird.io"
 FIRST_PORT=51820
+SYSTEMD_DIR="${VPN_EXIT_SYSTEMD_DIR:-/etc/systemd/system}"
+MONITOR_UNIT="$CLI_NAME-monitor"
+MONITOR_HEALTHY_RUNS=3
 
 log() { printf '\n%s\n' "$*"; }
 
@@ -500,6 +503,7 @@ cmd_update_token() {
   check_api_token false
   save_api_token
   echo "Saved the new access token for $API_URL."
+  ensure_monitor
 }
 
 api_setup_key() {
@@ -545,6 +549,124 @@ create_exit_node() {
   json_string id <<<"$API_BODY" >"$dir/exit-node-id"
   echo >>"$dir/exit-node-id"
   [[ -s "$dir/exit-node-id" ]]
+}
+
+EXIT_NODE_ENABLED=""
+read_exit_node() {
+  EXIT_NODE_ENABLED=""
+  api GET "/exit-nodes/$1" || return 1
+  local top
+  top="${API_BODY%%\"peers\":\[*}${API_BODY#*\"peers\":\[*\]}"
+  [[ "$(grep -o '"enabled":' <<<"$top" | wc -l)" == 1 ]] || return 1
+  EXIT_NODE_ENABLED="$(grep -o '"enabled":\(true\|false\)' <<<"$top" | cut -d: -f2)"
+  [[ -n "$EXIT_NODE_ENABLED" ]]
+}
+
+set_exit_node_enabled() {
+  local current pre after peers
+  read_exit_node "$1" || return 1
+  current="$EXIT_NODE_ENABLED"
+  [[ "$current" == "$2" ]] && return 0
+  pre="${API_BODY%%\"peers\":\[*}"
+  after="${API_BODY#*\"peers\":\[*\]}"
+  peers="${API_BODY:${#pre}:$((${#API_BODY} - ${#pre} - ${#after}))}"
+  if [[ "$pre" == *"\"enabled\":$current"* ]]; then
+    pre="${pre/\"enabled\":$current/\"enabled\":$2}"
+  else
+    after="${after/\"enabled\":$current/\"enabled\":$2}"
+  fi
+  api PUT "/exit-nodes/$1" "$pre$peers$after"
+}
+
+node_health() {
+  local id
+  id="$(compose "$1" ps -q vpn-exit 2>/dev/null || true)"
+  [[ -n "$id" ]] || { echo stopped; return; }
+  docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' "$id" 2>/dev/null || echo unknown
+}
+
+monitor_node() {
+  local dir="$BASE_DIR/$1" id health marker streak
+  marker="$dir/auto-disabled"
+  id="$(head -1 "$dir/exit-node-id" 2>/dev/null || true)"
+  [[ -n "$id" && "$(env_value "$dir" NB_MANAGEMENT_URL)" == "$API_URL" ]] || return 0
+  health="$(node_health "$1")"
+  case "$health" in
+  starting) return 0 ;;
+  healthy)
+    [[ -f "$marker" ]] || return 0
+    streak=$(($(cat "$marker" 2>/dev/null || echo 0) + 1))
+    if ((streak < MONITOR_HEALTHY_RUNS)); then
+      echo "$streak" >"$marker"
+    elif set_exit_node_enabled "$id" true || [[ "$API_STATUS" == 404 ]]; then
+      rm -f "$marker"
+      echo "$1: healthy again; enabled its exit node."
+    else
+      echo "WARNING: $1: could not enable its exit node (HTTP $API_STATUS)." >&2
+    fi
+    ;;
+  *)
+    if [[ -f "$marker" ]]; then
+      echo 0 >"$marker"
+      return 0
+    fi
+    read_exit_node "$id" || {
+      echo "WARNING: $1: could not read its exit node (HTTP $API_STATUS)." >&2
+      return 0
+    }
+    [[ "$EXIT_NODE_ENABLED" == true ]] || return 0
+    if set_exit_node_enabled "$id" false; then
+      echo 0 >"$marker"
+      echo "$1: $health; disabled its exit node until it recovers."
+    else
+      echo "WARNING: $1: could not disable its exit node (HTTP $API_STATUS)." >&2
+    fi
+    ;;
+  esac
+}
+
+cmd_monitor() {
+  API_URL="$(api_value NB_MANAGEMENT_URL)" API_TOKEN="$(api_value NB_API_TOKEN)"
+  [[ -n "$API_URL" && -n "$API_TOKEN" ]] || return 0
+  exec 9>"$BASE_DIR/.monitor.lock"
+  if command -v flock >/dev/null; then flock -n 9 || return 0; fi
+  local name
+  while read -r name; do
+    [[ -n "$name" ]] && monitor_node "$name"
+  done < <(instances)
+}
+
+ensure_monitor() {
+  [[ -n "$(api_value NB_API_TOKEN)" ]] && command -v systemctl >/dev/null || return 0
+  [[ "$(systemctl is-system-running 2>/dev/null || true)" != offline ]] || return 0
+  local service timer changed=false
+  service="[Unit]
+Description=Disable $CLI_NAME exit nodes while they are unhealthy
+After=docker.service
+
+[Service]
+Type=oneshot
+Environment=VPN_EXIT_DIR=$BASE_DIR
+ExecStart=$CLI_PATH monitor"
+  timer="[Unit]
+Description=Check $CLI_NAME exit nodes every minute
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=1min
+
+[Install]
+WantedBy=timers.target"
+  mkdir -p "$SYSTEMD_DIR"
+  if [[ "$(cat "$SYSTEMD_DIR/$MONITOR_UNIT.service" 2>/dev/null)" != "$service" ]]; then
+    printf '%s\n' "$service" >"$SYSTEMD_DIR/$MONITOR_UNIT.service" && changed=true
+  fi
+  if [[ "$(cat "$SYSTEMD_DIR/$MONITOR_UNIT.timer" 2>/dev/null)" != "$timer" ]]; then
+    printf '%s\n' "$timer" >"$SYSTEMD_DIR/$MONITOR_UNIT.timer" && changed=true
+  fi
+  if $changed; then systemctl daemon-reload; fi
+  systemctl enable --now "$MONITOR_UNIT.timer" >/dev/null 2>&1 ||
+    echo "WARNING: could not start $MONITOR_UNIT.timer; unhealthy exit nodes stay enabled." >&2
 }
 
 cmd_add() {
@@ -636,6 +758,7 @@ EOF
   if $use_api; then
     log "Creating the exit node in NetBird..."
     create_exit_node "$name" "${route_name:-$hostname}" "$(exit_description "$config" "$exit_ip")" && created=true
+    ensure_monitor
   fi
   if $created; then
     cat <<EOF
@@ -647,8 +770,8 @@ Exit node '$name' is running
 NetBird peer:  $hostname
 Exit node:     $shown
 Provider:      $(config_endpoint "$config")${exit_ip:+ (exit IP $exit_ip)}
-Direct port:   $port/udp: allow it in the host firewall and cloud security group.
-               Without it, peers go through a NetBird relay, which is much slower.
+Direct port:   $port/udp. Opening it in the cloud firewall lets clients on strict
+               networks (symmetric NAT) connect directly. Others do without it.
 
 Next, give people access in the NetBird dashboard:
   Access Control > Policies > Add Policy
@@ -674,8 +797,8 @@ Exit node '$name' is running
 
 NetBird peer:  $hostname
 Provider:      $(config_endpoint "$config")${exit_ip:+ (exit IP $exit_ip)}
-Direct port:   $port/udp: allow it in the host firewall and cloud security group.
-               Without it, peers go through a NetBird relay, which is much slower.
+Direct port:   $port/udp. Opening it in the cloud firewall lets clients on strict
+               networks (symmetric NAT) connect directly. Others do without it.
 
 Next, in the NetBird dashboard:
   1. Network Routing > Routes > Add Route > Exit Node
@@ -736,36 +859,58 @@ print_table() {
 }
 
 cmd_list() {
-  local name dir id status port conns ports=()
-  ROWS=($'NAME\tPEER\tPROVIDER\tPORT\tSTATUS\tCONNECTIONS\tROUTE NAME')
+  local name dir id project status port conns ports=() names=()
+  local -A ids=() health=()
   while read -r name; do
-    [[ -n "$name" ]] || continue
-    dir="$BASE_DIR/$name"
-    id="$(compose "$name" ps -q vpn-exit 2>/dev/null || true)"
-    status="stopped"
-    [[ -n "$id" ]] && status="$(docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' "$id" 2>/dev/null || echo unknown)"
-    port="$(env_value "$dir" NB_HOST_PORT)"
-    ports+=("${port:-51820}")
-    conns="-"
-    [[ -n "$id" ]] && conns="$(peer_connections "$name")"
-    ROWS+=("$name"$'\t'"$(env_value "$dir" NB_HOSTNAME)"$'\t'"$(config_endpoint "$dir/wg.conf")"$'\t'"${port:-51820}/udp"$'\t'"$status"$'\t'"$conns"$'\t'"$(plain "$(cat "$dir/route-name" 2>/dev/null || echo -)")")
+    [[ -n "$name" ]] && names+=("$name")
   done < <(instances)
-  if ((${#ROWS[@]} == 1)); then
+  if ((${#names[@]} == 0)); then
     echo "No exit nodes yet. Add one with: sudo $CLI_NAME add"
     return
   fi
+  while read -r project id; do
+    [[ -n "$id" ]] && ids["${project#netbird-vpn-exit-}"]="$id"
+  done < <(docker ps --filter label=com.docker.compose.service=vpn-exit \
+    --format '{{.Label "com.docker.compose.project"}} {{.ID}}' 2>/dev/null || true)
+  if ((${#ids[@]})); then
+    while read -r project status; do
+      health["${project#netbird-vpn-exit-}"]="$status"
+    done < <(docker inspect -f '{{index .Config.Labels "com.docker.compose.project"}} {{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' "${ids[@]}" 2>/dev/null || true)
+  fi
+  make_work_dir
+  for name in "${names[@]}"; do
+    [[ -n "${ids[$name]:-}" ]] && peer_connections "${ids[$name]}" >"$WORK_DIR/list-$name" &
+  done
+  wait
+  ROWS=($'NAME\tPEER\tPROVIDER\tPORT\tSTATUS\tCONNECTIONS\tROUTE NAME')
+  for name in "${names[@]}"; do
+    dir="$BASE_DIR/$name"
+    status="stopped" conns="-"
+    id="${ids[$name]:-}"
+    if [[ -n "$id" ]]; then
+      status="${health[$name]:-unknown}"
+      conns="$(cat "$WORK_DIR/list-$name" 2>/dev/null || echo -)"
+    fi
+    [[ -f "$dir/auto-disabled" ]] && status+=" (off)"
+    port="$(env_value "$dir" NB_HOST_PORT)"
+    ports+=("${port:-51820}")
+    ROWS+=("$name"$'\t'"$(env_value "$dir" NB_HOSTNAME)"$'\t'"$(config_endpoint "$dir/wg.conf")"$'\t'"${port:-51820}/udp"$'\t'"$status"$'\t'"$conns"$'\t'"$(plain "$(cat "$dir/route-name" 2>/dev/null || echo -)")")
+  done
   print_table
+  if compgen -G "$BASE_DIR/*/auto-disabled" >/dev/null; then
+    echo
+    echo "(off): disabled in NetBird while unhealthy; enabled again after ${MONITOR_HEALTHY_RUNS} healthy minutes."
+  fi
   cat <<EOF
 
-Open UDP $(port_ranges "${ports[@]}") inbound in the cloud firewall.
-Without it, clients behind strict NAT can't connect directly and use the slower relay.
+Opening UDP $(port_ranges "${ports[@]}") lets clients on strict networks (symmetric NAT)
+connect directly. Others connect directly without it.
 EOF
 }
 
-# peer_connections NAME: connected peers of an exit node, as "N direct, M relayed".
 peer_connections() {
   local json direct relayed
-  json="$(compose "$1" exec -T vpn-exit netbird status --json 2>/dev/null </dev/null)" || { echo "-"; return; }
+  json="$(docker exec "$1" netbird status --json 2>/dev/null </dev/null)" || { echo "-"; return; }
   direct="$(grep -cE '"connectionType": *"P2P"' <<<"${json//\},/$'\n'}" || true)"
   relayed="$(grep -cE '"connectionType": *"Relayed"' <<<"${json//\},/$'\n'}" || true)"
   if ((relayed)); then echo "$direct direct, $relayed relayed"; else echo "$direct direct"; fi
@@ -821,6 +966,7 @@ cmd_update() {
       echo "WARNING: $name is not healthy: sudo $CLI_NAME logs $name" >&2
     fi
   done
+  ensure_monitor
 }
 
 cmd_remove() {
@@ -874,6 +1020,8 @@ Commands:
   update [NAME]    update this command, the image and compose file, then restart (all, or NAME)
   remove NAME      stop and delete an exit node
   update-token     replace the saved access token (asks for it, or NB_API_TOKEN=TOKEN)
+  monitor          disable unhealthy exit nodes in NetBird, enable them once healthy
+                   (runs every minute on its own when a token is saved)
   help             show this help (also -h, --help, or COMMAND -h)
 
 At the config prompt, paste the config (not shown on screen) or enter a file path.
@@ -937,6 +1085,7 @@ main() {
   update) cmd_update "${2:-}" ;;
   remove) cmd_remove "${2:-}" ;;
   update-token) cmd_update_token ;;
+  monitor) cmd_monitor ;;
   *) die "unknown command '$cmd'. See: $CLI_NAME help" ;;
   esac
 }

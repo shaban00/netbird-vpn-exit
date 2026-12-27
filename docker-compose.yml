@@ -19,7 +19,7 @@ services:
       net.ipv6.conf.all.disable_ipv6: "0"
       net.ipv6.conf.all.forwarding: "1"
     ports:
-      # Lets peers connect directly instead of through a relay (much faster).
+      # Lets clients on strict networks (symmetric NAT) connect directly instead of through a relay.
       - "${NB_HOST_PORT:-51820}:${NB_HOST_PORT:-51820}/udp"
     volumes:
       - ./wg.conf:/config/wg.conf:ro
